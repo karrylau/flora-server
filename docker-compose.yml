@@ -1,0 +1,153 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: flora-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?Please set MYSQL_ROOT_PASSWORD in .env}"
+      TZ: "Asia/Shanghai"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+      - --max-allowed-packet=256M
+    volumes:
+      - flora_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -p\"$$MYSQL_ROOT_PASSWORD\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    container_name: flora-redis
+    restart: unless-stopped
+    volumes:
+      - flora_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: flora-kafka
+    restart: unless-stopped
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"
+
+  chat-service:
+    build:
+      context: ./chat_service_local
+    container_name: flora-chat-service
+    restart: unless-stopped
+    environment:
+      PORT: "5000"
+      MOCK_MODE: "${MOCK_MODE:-true}"
+      API_SWITCH: "${API_SWITCH:-OFF}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-https://api.openai.com/v1}"
+      LLM_MODEL: "${LLM_MODEL:-gpt-4o-mini}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      REQUEST_TIMEOUT: "${REQUEST_TIMEOUT:-90}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+
+  flora-backend:
+    build:
+      context: ./FLoRA-main
+    container_name: flora-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      chat-service:
+        condition: service_healthy
+    environment:
+      DATABASE_AUTO_INIT: "${DATABASE_AUTO_INIT:-true}"
+      MYSQL_HOST: "mysql"
+      MYSQL_PORT: "3306"
+      MYSQL_USER: "${MYSQL_USER:-root}"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?Please set MYSQL_ROOT_PASSWORD in .env}"
+      REDIS_HOST: "redis"
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-}"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      CHAT_SERVICE_URL: "http://chat-service:5000"
+      FLORA_JWT_SECRET: "${FLORA_JWT_SECRET:-change_me_random_jwt_secret}"
+      FLORA_LAB_USERNAME: "${FLORA_LAB_USERNAME:-flora_lab}"
+      FLORA_LAB_PASSWORD: "${FLORA_LAB_PASSWORD:-change_me_lab_password}"
+      ETHERPAD_API_KEY: "${ETHERPAD_API_KEY:-change_me_etherpad_key}"
+      TZ: "Asia/Shanghai"
+
+  moodle:
+    image: moodlehq/moodle-php-apache:7.4
+    container_name: flora-moodle
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      flora-backend:
+        condition: service_started
+    ports:
+      - "${MOODLE_PORT:-18081}:80"
+    environment:
+      MYSQL_HOST: "mysql"
+      MYSQL_PORT: "3306"
+      MYSQL_USER: "${MYSQL_USER:-root}"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?Please set MYSQL_ROOT_PASSWORD in .env}"
+      PUBLIC_HOST: "${PUBLIC_HOST:-}"
+      PUBLIC_SCHEME: "${PUBLIC_SCHEME:-https}"
+      MOODLE_WWWROOT: "${MOODLE_WWWROOT:-http://localhost:18081/moodle}"
+    volumes:
+      - ./moodle_overlay/config.php:/mnt/config.php:ro
+      - ./moodle_overlay/version.php:/mnt/version.php:ro
+      - ./moodle_overlay/filter/generico:/mnt/generico:ro
+      - ./moodle_overlay/filter/multilang2:/mnt/multilang2:ro
+      - ./moodle_overlay/moodle_apache.conf:/etc/apache2/sites-enabled/000-default.conf:ro
+      - flora_moodlecode:/var/www/moodle
+      - flora_moodledata:/var/www/moodledata
+    command: >
+      bash -c "if [ ! -f /var/www/moodle/lib/setup.php ]; then
+        echo 'Downloading official Moodle 4.0.4...';
+        rm -rf /var/www/moodle/* /tmp/moodle.zip /tmp/moodle_ext &&
+        curl -fL --retry 3 https://github.com/moodle/moodle/archive/refs/tags/v4.0.4.zip -o /tmp/moodle.zip &&
+        php -r '\$$z=new ZipArchive(); if(\$$z->open(\"/tmp/moodle.zip\")!==true){exit(1);} \$$z->extractTo(\"/tmp/moodle_ext\"); \$$z->close();' &&
+        mv /tmp/moodle_ext/moodle-4.0.4/* /var/www/moodle/ &&
+        rm -rf /tmp/moodle.zip /tmp/moodle_ext;
+      fi &&
+      cp -f /mnt/config.php /var/www/moodle/config.php &&
+      cp -f /mnt/version.php /var/www/moodle/version.php &&
+      mkdir -p /var/www/moodle/filter/generico /var/www/moodle/filter/multilang2 &&
+      cp -a /mnt/generico/. /var/www/moodle/filter/generico/ &&
+      cp -a /mnt/multilang2/. /var/www/moodle/filter/multilang2/ &&
+      mkdir -p /var/www/moodledata &&
+      chown -R www-data:www-data /var/www/moodledata &&
+      a2enmod proxy proxy_http proxy_wstunnel rewrite headers &&
+      apache2-foreground"
+
+volumes:
+  flora_mysql_data:
+  flora_redis_data:
+  flora_moodledata:
+  flora_moodlecode:

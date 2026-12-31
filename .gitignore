@@ -1,0 +1,32 @@
+# Secrets & local runtime configs
+.env
+.env.local
+chat_service_local/.env
+chat_service_local/api_switch.txt
+
+# Local certs, tunnels, backups & exported data
+tunnel/
+backup/
+data_export/
+logs/
+*.pem
+*.key
+*credentials*.json
+*.xlsx
+
+# Build artifacts & large archives
+FLoRA-main/target/
+*.jar
+*.zip
+*.sql.bak
+*.bak
+*.gbk
+
+# Python / OS / IDE
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
